@@ -60,11 +60,17 @@ def parse_daemon_nodes(raw: str | None, default_port: int,
     return result
 
 
+_UCX_ENV_KEYS = ("UCX_NET_DEVICES", "UCX_MAX_RNDV_RAILS", "UCX_TLS")
+
+
 def configure_ucx_env(ips: list[str], rank: int | None = None) -> str:
-    """Pin UCX to the RDMA NIC owning this process's IP. Must run before `import nixl`.
+    """Pin UCX to the RDMA NIC owning this process's IP. Must run before creating the NIXL agent.
 
     Rank r uses ips[r % len]; the scheduler (rank=None) also uses ips[0]. The IP is
     resolved on this host, so interface names may differ across nodes."""
+    for key in _UCX_ENV_KEYS:
+        if key in os.environ and not os.environ[key].strip():
+            del os.environ[key]
     ip = ips[0] if rank is None else ips[rank % len(ips)]
     nic = netdev_of_ip(ip)
     ib_dir = f"/sys/class/net/{nic}/device/infiniband"
@@ -79,7 +85,9 @@ def configure_ucx_env(ips: list[str], rank: int | None = None) -> str:
     os.environ["UCX_NET_DEVICES"] = f"{ibdev}:1"
     # One NIC per process; UCX multi-rail rendezvous has crashed here before.
     os.environ["UCX_MAX_RNDV_RAILS"] = "1"
-    os.environ.setdefault("UCX_TLS", "rc,cuda_copy,cuda_ipc")
+    # Dedicated IAXL_RDMA_UCX_TLS override avoids inheriting non-RC UCX_TLS set for
+    # co-existing connectors (e.g. vLLM NixlConnector under MultiConnector).
+    os.environ["UCX_TLS"] = os.environ.get("IAXL_RDMA_UCX_TLS", "rc,cuda_copy,cuda_ipc")
     log.info("%s: RDMA NIC %s (%s, %s)", who, ibdev, nic, ip)
     return ibdev
 
@@ -94,19 +102,30 @@ class rdma_xfer:
 
     def __init__(self, name: str, ips: list[str], listen_port: int | None = None,
                  rank: int | None = None):
-        self.ibdev = configure_ucx_env(ips, rank=rank)  # must precede `import nixl`
-        from nixl._api import nixl_agent, nixl_agent_config
+        # Save and restore process-global UCX_* vars around NIXL agent creation so
+        # co-existing NIXL agents in the same process (e.g. vLLM NixlConnector in
+        # MultiConnector P/D mode) keep their own UCX configuration.
+        saved_ucx_env = {k: os.environ.get(k) for k in _UCX_ENV_KEYS}
+        try:
+            self.ibdev = configure_ucx_env(ips, rank=rank)
+            from nixl._api import nixl_agent, nixl_agent_config
 
-        # The listen (comm) thread also drives fetch_remote_metadata /
-        # send_local_metadata; without it those calls are silently dropped.
-        cfg = nixl_agent_config(
-            enable_prog_thread=True,
-            enable_listen_thread=True,
-            backends=["UCX"],
-            listen_port=listen_port or 0,
-        )
-        self.name = name
-        self.agent = nixl_agent(name, cfg)
+            # The listen (comm) thread also drives fetch_remote_metadata /
+            # send_local_metadata; without it those calls are silently dropped.
+            cfg = nixl_agent_config(
+                enable_prog_thread=True,
+                enable_listen_thread=True,
+                backends=["UCX"],
+                listen_port=listen_port or 0,
+            )
+            self.name = name
+            self.agent = nixl_agent(name, cfg)
+        finally:
+            for k, v in saved_ucx_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
         self._handles = []
 
     # -- peers ---------------------------------------------------------------

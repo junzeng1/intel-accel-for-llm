@@ -30,10 +30,13 @@ if [[ -n "${VLLM_SERVE_CMDLINE_ARGS:-}" ]]; then
 fi
 read -r -a extra_args <<<"${VLLM_SERVE_EXTRA_ARGS:-}"
 
+KV_TRANSFER_CONFIG=${KV_TRANSFER_CONFIG:-'{"kv_connector":"KVShrinkConnector","kv_connector_module_path":"kvshrink.kvshrink_connector","kv_role":"kv_both"}'}
+VLLM_LOG_FILE=${VLLM_LOG_FILE:-log.kvshrink-vllm}
+
 vllm serve "$MODEL" \
-    --kv-transfer-config '{"kv_connector":"KVShrinkConnector","kv_connector_module_path":"kvshrink.kvshrink_connector","kv_role":"kv_both"}' \
+    --kv-transfer-config "$KV_TRANSFER_CONFIG" \
     "${parallel_args[@]}" \
     "${block_args[@]}" \
     "${serve_args[@]}" \
     "${extra_args[@]}" \
-    2>&1 | tee log.kvshrink-vllm
+    2>&1 | tee "$VLLM_LOG_FILE"

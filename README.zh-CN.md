@@ -166,6 +166,7 @@ curl -X POST http://localhost:18700/v1/cache/evict \
 	-d '{"enable":true}'
 ```
 
-## 跨节点 KV Cache 复用
+## 跨节点 KV Cache 复用与 P/D 分离部署
 
-remote_pool 支持将 KV Cache 存储在独立的 daemon 节点，并通过 RDMA 与 vLLM client 节点传输和复用。部署拓扑、两侧构建与启动、逐 rank 网口配置及运维步骤见[跨节点 KV Cache 使用文档](doc/usage/remote-pool-kvstore.zh-CN.md)。
+- **单节点远端存储池**：`remote_pool` 支持将 KV Cache 存储在独立的 daemon 节点，并通过 RDMA 与 vLLM client 节点传输和复用。部署拓扑、两侧构建与启动、逐 rank 网口配置及运维步骤见[跨节点 KV Cache 使用文档](doc/usage/remote-pool-kvstore.zh-CN.md)。
+- **多 HeadNode 混合分层与 Prefill/Decode（P/D）分离**：支持多个 HeadNode 通过本地 DDR + 远端共享 Daemon 集群进行跨节点 KV Cache 复用，并支持通过 vLLM `MultiConnector`（`NixlConnector` + `KVShrinkConnector`）部署 Prefill/Decode 分离服务，详见[多 HeadNode 跨节点共享与 P/D 分离使用指南](doc/usage/multi-headnode-hybrid-kvcache.zh-CN.md)。

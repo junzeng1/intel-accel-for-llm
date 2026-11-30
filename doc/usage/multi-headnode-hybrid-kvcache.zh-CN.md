@@ -219,6 +219,143 @@ flowchart LR
 
 ---
 
+### 3.5 Prefill / Decode（P/D）分离部署（`MultiConnector`：`NixlConnector` + `KVShrinkConnector`）
+
+在 Prefill/Decode 分离场景下，推荐采用 vLLM V1 原生 `MultiConnector` 组合方式（不影响既有的非 P/D 分离部署）：
+
+- **Prefill 节点（Producer）**：挂载 `MultiConnector`，按顺序组合 `NixlConnector (kv_role=kv_producer)` 与 `KVShrinkConnector (kv_role=kv_both)`。
+  - `KVShrinkConnector` 负责跨请求的历史 Prefix Cache 复用（支持纯本地、纯远端或“本地 DDR + 远端共享 Daemon 集群”混合分层模式，使多个 Prefill 节点共享全局压缩 KV 池）；
+  - `NixlConnector` 负责将当前请求在 Prefill GPU HBM 中准备就绪的完整 Prompt KV（含非整块对齐的尾部 Token）通过 1-hop GPU-to-GPU NIXL/UCX 直传给 Decode 节点。
+- **Decode 节点（Consumer）**：仅需挂载 `NixlConnector (kv_role=kv_consumer)`，无需连接 IAXL Daemon，也不占用本机 DDR 池和 QAT 资源，甚至可使用与 Prefill 不同的 TP 并行度。
+- **P/D 路由转发层（Router / Proxy）**：将客户端请求先以 `max_tokens=1, do_remote_decode=True` 发给 Prefill，拿到返回的 `kv_transfer_params`（含 Prefill 引擎握手地址与 GPU `remote_block_ids`）后转发给 Decode 流式生成后续 Token。仓库提供开箱即用的 [`examples/pd_disagg_proxy.py`](../../examples/pd_disagg_proxy.py)，也可对接官方 `vllm-router --vllm-pd-disaggregation`。
+
+```mermaid
+flowchart LR
+    Client["Client"] --> Proxy["P/D Proxy (:9000)<br/>examples/pd_disagg_proxy.py"]
+    Proxy -->|"1. max_tokens=1<br/>do_remote_decode=True"| P["Prefill 实例 (:8100)<br/>MultiConnector:<br/>Nixl(producer) + KVShrink(both)"]
+    P <==>|"跨请求历史前缀复用<br/>(本地 DDR + 远端 GDR)"| Daemon["远端共享 Daemon (:5555)<br/>(QAT 压缩 + 共享 DDR/SSD)"]
+    Proxy -->|"2. 原请求 + kv_transfer_params"| D["Decode 实例 (:8200)<br/>NixlConnector(consumer)"]
+    P ==>|"3. 当次请求 1-hop<br/>GPU-to-GPU NIXL READ"| D
+```
+
+#### （1）P/D 分离专用参数说明
+
+| 参数 / 环境变量 | 适用端 | 示例值 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `VLLM_NIXL_SIDE_CHANNEL_HOST` | Prefill & Decode | `10.10.10.11` | `NixlConnector` 交换显存元数据的监听/通告地址，需填写对端可达的本机 IP |
+| `VLLM_NIXL_SIDE_CHANNEL_PORT` | Prefill & Decode | Prefill `5600`，Decode `5610` | `NixlConnector` 侧信道端口；**同机部署多个实例时必须错开** |
+| `UCX_NET_DEVICES` | Prefill & Decode | `mlx5_1:1` | 指定 `NixlConnector` P$\leftrightarrow$D 传输使用的激活 RoCE 网口（多子网环境下避免跨子网网卡错配）；不影响 `KVShrinkConnector` 内部按 `IAXL_RDMA_CLIENT_NIC_IPS` 独立选卡 |
+| `IAXL_RDMA_UCX_TLS` | Prefill（可选） | 默认 `rc,cuda_copy,cuda_ipc` | 仅控制 `IAXL` 连接远端 Daemon 的 UCX 传输层，与进程级的 `UCX_TLS` 相互隔离 |
+| `KV_TRANSFER_CONFIG` | Prefill & Decode | 见下方启动步骤 | 传给 `vllm serve --kv-transfer-config` 的 JSON 配置；未设置时 `examples/kvshrink-vllm-serve.sh` 默认沿用非 P/D 的单 `KVShrinkConnector` 配置 |
+
+> **重要注意事项**：
+> 1. **子连接器顺序**：Prefill 的 `MultiConnector.connectors` 数组中建议固定将 `NixlConnector` 放在第 1 项、`KVShrinkConnector` 放在第 2 项。
+> 2. **KV 布局一致性**：启用 `NixlConnector` 后，非 MLA 模型的 GPU KV 布局会自动切换为 `LBHNC`。首次从非 P/D 模式切换到 P/D 模式时，请为 Daemon 和 Prefill 指定新的 `IAXL_CACHE_DIR`（或清空旧 `_data` 目录），且共享同一远端 Daemon 的所有 Prefill 节点应统一开启相同布局。
+
+#### （2）配置与启动步骤示例（远端存储节点 Daemon + 单机/多机 Prefill & Decode）
+
+以下示例对应典型双机/单机验证拓扑：远端存储节点为 `10.10.10.10,10.10.11.10`，计算节点为 `10.10.10.11,10.10.11.11`（GPU 0,1 运行 TP=2 Prefill，GPU 2,3 运行 TP=2 Decode；多机部署时只需将 Decode 放到另一台 GPU 节点并替换其 IP）。
+
+1. **在远端存储节点（`10.10.10.10`）启动共享 Daemon**：
+
+   ```bash
+   # 在存储节点的 iaxl.vllm 容器内执行
+   export IAXL_RDMA_ENABLE=1
+   export IAXL_RDMA_DAEMON_NIC_IPS="10.10.10.10,10.10.11.10"
+   export IAXL_RDMA_DAEMON_PORT=5555
+   export IAXL_RDMA_TP_SIZE=2
+   export TP_SIZE=2
+   export IAXL_DDR_POOL_SIZE_GB=24
+   export IAXL_CACHE_DIR="_data/kvcache_pd_daemon"
+   export IAXL_KV_COMPRESSION=1
+   export IAXL_QAT_ZIP_ENABLE=1
+   export IAXL_KV_DATA_SHUFFLE=1
+   ./examples/kvshrink-daemon.sh
+   ```
+
+2. **启动 Prefill 实例（GPU 0,1，混合分层模式 + `MultiConnector` ）**：
+
+   ```bash
+   export PYTHONHASHSEED=42
+   export MODEL="/mnt/data/models/Qwen2.5-32B-Instruct"
+   export TP_SIZE=2
+   export CUDA_VISIBLE_DEVICES=0,1
+   export PORT=8100
+
+   # 1) NixlConnector P->D 直传配置
+   export VLLM_NIXL_SIDE_CHANNEL_HOST=10.10.10.11
+   export VLLM_NIXL_SIDE_CHANNEL_PORT=5600
+   export UCX_NET_DEVICES=mlx5_1:1
+
+   # 2) IAXL 混合分层配置（本地 DDR 4GB/rank + 远端共享 Daemon；设为 0 则为纯远端模式）
+   export IAXL_RDMA_ENABLE=1
+   export IAXL_DDR_POOL_SIZE_GB=4
+   export IAXL_RDMA_DAEMON_NIC_IPS="10.10.10.10,10.10.11.10"
+   export IAXL_RDMA_CLIENT_NIC_IPS="10.10.10.11,10.10.11.11"
+   export IAXL_RDMA_DAEMON_PORT=5555
+   export IAXL_RDMA_TP_SIZE=2
+   export IAXL_CLIENT_ID="pd_prefill1"
+   export IAXL_CACHE_DIR="_data/kvcache_pd_prefill"
+   export IAXL_API_CONTROLLER_PORT=18700
+   export IAXL_API_WORKER_BASE_PORT=18800
+   export VLLM_CPU_OMP_THREADS_BIND="0-8|9-17"
+   export KVSHRINK_CPU_OMP_THREADS_BIND="0-8|9-17"
+   export KVSHRINK_QAT_DEVICES="0,1|2,3"
+
+   # 3) 挂载 MultiConnector
+   export KV_TRANSFER_CONFIG='{"kv_connector":"MultiConnector","kv_role":"kv_producer","kv_connector_extra_config":{"connectors":[{"kv_connector":"NixlConnector","kv_role":"kv_producer","kv_load_failure_policy":"fail"},{"kv_connector":"KVShrinkConnector","kv_connector_module_path":"kvshrink.kvshrink_connector","kv_role":"kv_both"}]}}'
+   export MAX_MODEL_LEN=16384
+   export VLLM_LOG_FILE=log.pd-prefill
+   ./examples/kvshrink-vllm-serve.sh
+   ```
+
+   > 若有多个 Prefill 节点（如 `pd_prefill2`），只需修改各节点的 `IAXL_RDMA_CLIENT_NIC_IPS`、`VLLM_NIXL_SIDE_CHANNEL_HOST` 与 `IAXL_CLIENT_ID`，即可通过远端 Daemon 在整个 Prefill 集群间共享 KV Cache。
+
+3. **启动 Decode 实例（GPU 2,3，仅 `NixlConnector` ）**：
+
+   ```bash
+   export PYTHONHASHSEED=42
+   export MODEL="/mnt/data/models/Qwen2.5-32B-Instruct"
+   export TP_SIZE=2
+   export CUDA_VISIBLE_DEVICES=2,3
+   export PORT=8200
+
+   export VLLM_NIXL_SIDE_CHANNEL_HOST=10.10.10.11
+   export VLLM_NIXL_SIDE_CHANNEL_PORT=5610   # 同机部署时须与 Prefill (5600) 错开
+   export UCX_NET_DEVICES=mlx5_1:1
+   export VLLM_CPU_OMP_THREADS_BIND="36-44|45-53"
+
+   vllm serve "$MODEL" \
+       --kv-transfer-config '{"kv_connector":"NixlConnector","kv_role":"kv_consumer","kv_load_failure_policy":"fail"}' \
+       -tp "$TP_SIZE" \
+       --trust-remote-code \
+       --max-model-len 16384 \
+       --port "$PORT" \
+       --no-enable-prefix-caching \
+       --gpu-memory-utilization 0.85 \
+       2>&1 | tee log.pd-decode
+   ```
+
+4. **启动 P/D 路由代理并发起验证请求**：
+
+   ```bash
+   # 支持传入多个 --prefill 和 --decode 实例地址实现轮询负载均衡
+   python3 ./examples/pd_disagg_proxy.py \
+       --host 0.0.0.0 --port 9000 \
+       --prefill 127.0.0.1:8100 \
+       --decode 127.0.0.1:8200
+
+   # 发送测试请求
+   curl -s http://localhost:9000/v1/chat/completions \
+       -H "Content-Type: application/json" \
+       -d '{"model":"/mnt/data/models/Qwen2.5-32B-Instruct","messages":[{"role":"user","content":"Hello!"}],"max_tokens":64}'
+   ```
+
+   - **观察 P$\rightarrow$D 传输生效**：Proxy 日志打印 `prefill=... -> decode=... blocks=N`，Decode 日志中无全量重算；
+   - **观察 IAXL 跨请求复用生效**：重复发送长前缀请求时，Prefill 日志打印 `get_num_new_matched_tokens ... externally-cached tokens: <N>`，且 TTFT 大幅下降。
+
+---
+
 ## 四、状态验证
 
 在任意 HeadNode 上通过管理接口查看本地与远端混合连接状态：

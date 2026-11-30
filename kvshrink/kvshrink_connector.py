@@ -151,14 +151,20 @@ class KVShrinkConnector(KVConnectorBase_V1, SupportsHMA):
         block_sizes = {g.kv_cache_spec.block_size for g in kv_cache_config.kv_cache_groups}
         assert len(block_sizes) == 1, block_sizes
         self.block_size = block_sizes.pop()
+        ktc = vllm_config.kv_transfer_config
+        self._can_load = ktc is None or ktc.is_kv_consumer
+        self._can_save = ktc is None or ktc.is_kv_producer
         logger.info(
             "KVShrinkConnector(%s): block_size=%d, has_mamba=%s, "
-            "mamba_cache_mode=%r, prefix caching=%s",
+            "mamba_cache_mode=%r, prefix caching=%s, kv_role=%r (load=%s, save=%s)",
             role.name,
             self.block_size,
             self.has_mamba,
             vllm_config.cache_config.mamba_cache_mode,
             vllm_config.cache_config.enable_prefix_caching,
+            ktc.kv_role if ktc is not None else None,
+            self._can_load,
+            self._can_save,
         )
         self.num_mamba_layers = sum(
             len(names) for is_mamba, names in self.groups if is_mamba
@@ -299,6 +305,14 @@ class KVShrinkConnector(KVConnectorBase_V1, SupportsHMA):
         if self._req_states.pop(request.request_id, None) is not None:
             logger.warning("Discarded stale state for request %s", request.request_id)
 
+        # In P/D disaggregation, decode requests flagged with do_remote_prefill pull
+        # their prompt KV directly from the prefill peer (e.g. via NixlConnector).
+        if (request.kv_transfer_params or {}).get("do_remote_prefill"):
+            self._req_states[request.request_id] = ReqState(
+                num_computed_tokens=num_computed_tokens,
+            )
+            return 0, False
+
         # vLLM always computes the last prompt token, so it is never loaded.
         num_blocks = (request.num_tokens - 1) // self.block_size
         block_hashes: list[str] = []
@@ -311,6 +325,13 @@ class KVShrinkConnector(KVConnectorBase_V1, SupportsHMA):
             block_hashes=block_hashes,
         )
         self._req_states[request.request_id] = state
+
+        if not self._can_load:
+            if self.has_mamba and self._can_save:
+                state.mamba_existence_cache = self._store().has(
+                    block_hashes, label="mamba", truncate=False
+                )
+            return 0, False
 
         matched_blocks = next(
             (
@@ -437,9 +458,10 @@ class KVShrinkConnector(KVConnectorBase_V1, SupportsHMA):
         request: "Request",
         block_ids: list[int],
     ) -> tuple[bool, Optional[dict[str, Any]]]:
-        # True = defer freeing to get_finished() (async load/save may still run).
+        # True = defer freeing to get_finished() (async save may still run).
+        # Consumer-only instances never submit saves, so blocks can be freed immediately.
         self._req_states.pop(request.request_id, None)
-        return True, None
+        return self._can_save, None
 
     def request_finished_all_groups(
         self,
@@ -456,11 +478,12 @@ class KVShrinkConnector(KVConnectorBase_V1, SupportsHMA):
         for request in scheduler_output.scheduled_new_reqs:
             state = self._req_states[request.req_id]
             state.block_ids = [list(ids) for ids in request.block_ids]
-            self._add_request_to_save(
-                request.req_id,
-                request.num_computed_tokens,
-                num_scheduled_tokens[request.req_id],
-            )
+            if self._can_save and state.block_hashes:
+                self._add_request_to_save(
+                    request.req_id,
+                    request.num_computed_tokens,
+                    num_scheduled_tokens[request.req_id],
+                )
 
         cached_reqs = scheduler_output.scheduled_cached_reqs
         for index, req_id in enumerate(cached_reqs.req_ids):
@@ -469,15 +492,16 @@ class KVShrinkConnector(KVConnectorBase_V1, SupportsHMA):
 
             state = self._req_states[req_id]
             new_block_ids = cached_reqs.new_block_ids[index]
-            if new_block_ids:
+            if new_block_ids and state.block_ids:
                 for ids, new_ids in zip(state.block_ids, new_block_ids):
                     ids.extend(new_ids)
             # Decode steps start past the prompt's hashes and save nothing.
-            self._add_request_to_save(
-                req_id,
-                cached_reqs.num_computed_tokens[index],
-                num_scheduled_tokens[req_id],
-            )
+            if self._can_save and state.block_hashes:
+                self._add_request_to_save(
+                    req_id,
+                    cached_reqs.num_computed_tokens[index],
+                    num_scheduled_tokens[req_id],
+                )
 
         # kvshrink loads asynchronously, but its start_load_kv only submits
         # host-side work; running it before the forward keeps the 0.23-style
@@ -796,6 +820,15 @@ class KVShrinkConnector(KVConnectorBase_V1, SupportsHMA):
                     self._early_promoted_tasks[req_id] = tasks
                     finished_recving.add(req_id)
 
+        if not self._can_save:
+            for req_id in finished_req_ids:
+                self._pending_load_tasks.pop(req_id, None)
+                self._pending_load_layers.pop(req_id, None)
+                self._early_promoted_tasks.pop(req_id, None)
+                self._active_promoted_tasks.pop(req_id, None)
+                self._load_bundle_ids.pop(req_id, None)
+            return None, (finished_recving or None)
+
         self._deferred_finished_req_ids.update(finished_req_ids)
         completed: set[str] = set()
 
@@ -830,3 +863,8 @@ class KVShrinkConnector(KVConnectorBase_V1, SupportsHMA):
 
         self._deferred_finished_req_ids.difference_update(completed)
         return (completed or None), (finished_recving or None)
+
+    def shutdown(self) -> None:
+        if self.kvstore is not None:
+            self.kvstore.stop()
+            self.kvstore = None
