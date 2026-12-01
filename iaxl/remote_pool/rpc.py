@@ -212,6 +212,10 @@ class RpcChannel:
             else:
                 logger.warning("rpc: unexpected notif kind %r", kind)
 
+    def poll(self):
+        with self._lock:
+            self.drain()
+
 
 # -- daemon --------------------------------------------------------------------
 

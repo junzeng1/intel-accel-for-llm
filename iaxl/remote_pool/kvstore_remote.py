@@ -334,19 +334,18 @@ class KVStoreRemote:
         cur_keys: List[str] = []
         cur_blobs: List[bytes] = []
         cur_bytes = 0
-        sent_hashes = False
         for k, b in zip(keys, blobs):
             entry_sz = len(k) + len(b) + 16
             if cur_keys and cur_bytes + entry_sz > max_payload:
-                payload = rpc.pack_compressed(label, [] if sent_hashes else block_hashes, cur_keys, cur_blobs)
+                # Commit block_hashes only on the final frame once all layers' blobs are in Mem.
+                payload = rpc.pack_compressed(label, [], cur_keys, cur_blobs)
                 node.rpc.call(rpc.PUT_COMPRESSED, payload)
-                sent_hashes = True
                 cur_keys, cur_blobs, cur_bytes = [], [], 0
             cur_keys.append(k)
             cur_blobs.append(b)
             cur_bytes += entry_sz
         if cur_keys:
-            payload = rpc.pack_compressed(label, [] if sent_hashes else block_hashes, cur_keys, cur_blobs)
+            payload = rpc.pack_compressed(label, block_hashes, cur_keys, cur_blobs)
             node.rpc.call(rpc.PUT_COMPRESSED, payload)
 
     def set_bundles_priority(self, bundle_ids: List[int], priority: int) -> int:
@@ -365,12 +364,12 @@ class KVStoreRemote:
             raise RuntimeError(f"{what}() not available in has-only mode (kv_caches not provided)")
         tasks = [results[n] for n in layer_names] if layer_names else list(results.values())
         for node in self._nodes:
-            node.rpc.drain()
+            node.rpc.poll()
         while not all(t.done for t in tasks):
             if not wait:
                 return False
             for node in self._nodes:
-                node.rpc.drain()
+                node.rpc.poll()
         return True
 
     def put_wait(self, put_results, layer_names=None, wait=True) -> bool:

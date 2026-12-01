@@ -227,6 +227,8 @@ export IAXL_DDR_POOL_SPILL_LOW_WATERMARK=${IAXL_DDR_POOL_SPILL_LOW_WATERMARK:-0.
 export IAXL_DDR_POOL_SPILL_INTERVAL_S=${IAXL_DDR_POOL_SPILL_INTERVAL_S:-5}            # Hybrid mode: background spill check interval (s)
 export IAXL_HYBRID_BYPASS_SINGLE_REQ_RATIO=${IAXL_HYBRID_BYPASS_SINGLE_REQ_RATIO:-0.30} # Bypass local DDR if single request exceeds this ratio of local pool
 export IAXL_HYBRID_PROMOTE_HIT_COUNT=${IAXL_HYBRID_PROMOTE_HIT_COUNT:-2}              # Mirror local blocks to remote after N hits (0 = disabled)
+export KVSHRINK_ROLE=${KVSHRINK_ROLE:-}                                               # Optional role override: save_only | load_only | both (unset = follow kv_role)
+export KVSHRINK_SAVE_CHUNK_TOKENS=${KVSHRINK_SAVE_CHUNK_TOKENS:-256}                  # Chunk size in tokens for save_only decode async writeback
 HOST_IP=$(ip route get 1 | awk '{print $7}' | tr -d '\n')
 export no_proxy=localhost,127.0.0.1,localaddress,.localdomain.com,.local,10.0.0.0/8,192.168.0.0/16,172.16.0.0/12,${HOST_IP}
 if env_truthy "$IAXL_RDMA_ENABLE" && [[ -n "$IAXL_RDMA_DAEMON_NIC_IPS" ]]; then

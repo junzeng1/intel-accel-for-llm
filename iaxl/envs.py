@@ -122,6 +122,10 @@ class Envs:
         self.IAXL_HYBRID_BYPASS_SINGLE_REQ_RATIO = _float("IAXL_HYBRID_BYPASS_SINGLE_REQ_RATIO", 0.30)
         self.IAXL_HYBRID_PROMOTE_HIT_COUNT = max(0, _int("IAXL_HYBRID_PROMOTE_HIT_COUNT", 2))
 
+        # Optional decode KV cache reuse settings (P/D disaggregation, pure-remote DDR=0 only)
+        self.KVSHRINK_ROLE = _str("KVSHRINK_ROLE", "").strip().lower()
+        self.KVSHRINK_SAVE_CHUNK_TOKENS = max(0, _int("KVSHRINK_SAVE_CHUNK_TOKENS", 256))
+
         self.IAXL_PROFILE_MODE = _str("IAXL_PROFILE_MODE", "").strip().lower()
         self.IAXL_METRICS_ENABLED = _bool("IAXL_METRICS_ENABLED")
         self.IAXL_PERFETTO_ENABLED = _bool("IAXL_PERFETTO_ENABLED")
